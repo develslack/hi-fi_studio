@@ -3,6 +3,7 @@
 
 typedef struct {
     TrackList *tl;
+    GtkWidget *row;
     TrackInfo *info;
     GtkWidget *num_label;
     GtkWidget *title_label;
@@ -20,6 +21,14 @@ void track_info_clear(TrackInfo *info)
     g_free(info->genre);
     g_free(info->duration);
     g_free(info->file_path);
+}
+
+void track_info_free(TrackInfo *info)
+{
+    if (info != NULL) {
+        track_info_clear(info);
+        g_free(info);
+    }
 }
 
 TrackInfo *track_info_copy(const TrackInfo *src)
@@ -42,8 +51,7 @@ static void track_row_data_free(gpointer data)
 {
     TrackRowData *rd = (TrackRowData *)data;
     if (rd != NULL) {
-        track_info_clear(rd->info);
-        g_free(rd->info);
+        track_info_free(rd->info);
         g_free(rd);
     }
 }
@@ -51,7 +59,9 @@ static void track_row_data_free(gpointer data)
 static gboolean is_convertible_format(const gchar *fmt)
 {
     if (fmt == NULL) return FALSE;
-    const gchar *supported[] = { "MP3", "OGG", "FLAC", "WAV", "M4A", "OPUS", "AAC", "WMA", "APE" };
+    const gchar *supported[] = {
+        "MP3", "OGG", "FLAC", "WAV", "M4A", "OPUS", "AAC", "WMA", "APE", "CDDA"
+    };
     for (gsize i = 0; i < G_N_ELEMENTS(supported); i++) {
         if (g_ascii_strcasecmp(fmt, supported[i]) == 0) return TRUE;
     }
@@ -67,13 +77,77 @@ static void format_time(gdouble seconds, gchar *buf, gsize buf_size)
     g_snprintf(buf, buf_size, "%02d:%02d", mins, secs);
 }
 
-static void on_section_toggled(GtkToggleButton *btn, gpointer data)
+static gchar *find_welcome_logo_path(void)
 {
-    if (!gtk_toggle_button_get_active(btn)) return;
+    gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (exe != NULL) {
+        gchar *bin_dir = g_path_get_dirname(exe);
+        gchar *installed = g_build_filename(bin_dir, "..", "icons", "hifiStudio.svg", NULL);
+        g_free(bin_dir);
+        g_free(exe);
+        if (g_file_test(installed, G_FILE_TEST_IS_REGULAR)) {
+            return installed;
+        }
+        g_free(installed);
+    }
+
+    if (g_file_test("resources/icons/hifiStudio.svg", G_FILE_TEST_IS_REGULAR)) {
+        return g_strdup("resources/icons/hifiStudio.svg");
+    }
+    return NULL;
+}
+
+static void on_tab_toggled(GtkToggleButton *btn, gpointer data)
+{
     TrackList *tl = (TrackList *)data;
-    const gchar *label = gtk_button_get_label(GTK_BUTTON(btn));
-    if (tl->callbacks.on_section_changed) {
-        tl->callbacks.on_section_changed(label, tl->user_data);
+    if (tl->suppress_signals || !gtk_toggle_button_get_active(btn)) return;
+
+    TrackViewMode mode = (TrackViewMode)GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(btn), "view-mode"));
+    track_list_set_view_mode(tl, mode);
+    if (tl->callbacks.on_view_mode_changed != NULL) {
+        tl->callbacks.on_view_mode_changed(mode, tl->user_data);
+    }
+}
+
+static void on_playlist_combo_changed(GtkComboBox *combo, gpointer data)
+{
+    TrackList *tl = (TrackList *)data;
+    if (tl->suppress_signals) return;
+
+    gchar *name = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(combo));
+    if (name != NULL && tl->callbacks.on_playlist_selected != NULL) {
+        tl->callbacks.on_playlist_selected(name, tl->user_data);
+    }
+    g_free(name);
+}
+
+static void on_new_pl_btn_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    TrackList *tl = (TrackList *)data;
+    if (tl->callbacks.on_new_playlist_clicked != NULL) {
+        tl->callbacks.on_new_playlist_clicked(tl->user_data);
+    }
+}
+
+static void on_del_pl_btn_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    TrackList *tl = (TrackList *)data;
+    gchar *name = track_list_get_selected_playlist(tl);
+    if (name != NULL && tl->callbacks.on_delete_playlist_clicked != NULL) {
+        tl->callbacks.on_delete_playlist_clicked(name, tl->user_data);
+    }
+    g_free(name);
+}
+
+static void on_aux_clear_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    TrackList *tl = (TrackList *)data;
+    if (tl->callbacks.on_clear_active_list != NULL) {
+        tl->callbacks.on_clear_active_list(tl->user_data);
     }
 }
 
@@ -82,6 +156,43 @@ static void on_btn_play(GtkButton *b, gpointer d)  { (void)b; TrackList *tl = d;
 static void on_btn_pause(GtkButton *b, gpointer d) { (void)b; TrackList *tl = d; if (tl->callbacks.on_pause) tl->callbacks.on_pause(tl->user_data); }
 static void on_btn_stop(GtkButton *b, gpointer d)  { (void)b; TrackList *tl = d; if (tl->callbacks.on_stop)  tl->callbacks.on_stop(tl->user_data); }
 static void on_btn_next(GtkButton *b, gpointer d)  { (void)b; TrackList *tl = d; if (tl->callbacks.on_next)  tl->callbacks.on_next(tl->user_data); }
+
+static void on_shuffle_toggled(GtkToggleButton *btn, gpointer data)
+{
+    TrackList *tl = (TrackList *)data;
+    if (tl->callbacks.on_shuffle_toggled != NULL) {
+        tl->callbacks.on_shuffle_toggled(gtk_toggle_button_get_active(btn), tl->user_data);
+    }
+}
+
+static void update_repeat_button_ui(TrackList *tl)
+{
+    switch (tl->repeat_mode) {
+        case REPEAT_MODE_ALBUM:
+            gtk_button_set_label(GTK_BUTTON(tl->repeat_btn), "Repetir: Álbum");
+            gtk_widget_set_tooltip_text(tl->repeat_btn, "Repetir todo el álbum/lista");
+            break;
+        case REPEAT_MODE_TRACK:
+            gtk_button_set_label(GTK_BUTTON(tl->repeat_btn), "Repetir: Pista");
+            gtk_widget_set_tooltip_text(tl->repeat_btn, "Repetir continuamente la pista actual");
+            break;
+        default:
+            gtk_button_set_label(GTK_BUTTON(tl->repeat_btn), "Repetir: No");
+            gtk_widget_set_tooltip_text(tl->repeat_btn, "Repetición desactivada");
+            break;
+    }
+}
+
+static void on_repeat_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    TrackList *tl = (TrackList *)data;
+    tl->repeat_mode = (RepeatMode)((tl->repeat_mode + 1) % REPEAT_MODE_COUNT);
+    update_repeat_button_ui(tl);
+    if (tl->callbacks.on_repeat_changed != NULL) {
+        tl->callbacks.on_repeat_changed(tl->repeat_mode, tl->user_data);
+    }
+}
 
 static void on_btn_convert_album(GtkButton *btn, gpointer data)
 {
@@ -136,12 +247,26 @@ static void on_row_share_clicked(GtkButton *btn, gpointer data)
     }
 }
 
-static void on_row_add_queue_clicked(GtkButton *btn, gpointer data)
+static void on_row_enqueue_clicked(GtkButton *btn, gpointer data)
 {
     (void)btn;
     TrackRowData *rd = (TrackRowData *)data;
-    if (rd->tl->callbacks.on_add_to_queue) {
-        rd->tl->callbacks.on_add_to_queue(rd->info, rd->tl->user_data);
+    if (rd->tl->callbacks.on_enqueue_track) {
+        rd->tl->callbacks.on_enqueue_track(rd->info, rd->tl->user_data);
+    }
+}
+
+static void on_row_list_action_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    TrackRowData *rd = (TrackRowData *)data;
+    if (rd->tl->view_mode == TRACK_VIEW_PLAYLISTS || rd->tl->view_mode == TRACK_VIEW_QUEUE) {
+        if (rd->tl->callbacks.on_remove_row != NULL) {
+            gint idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(rd->row));
+            rd->tl->callbacks.on_remove_row(idx, rd->info, rd->tl->user_data);
+        }
+    } else if (rd->tl->callbacks.on_add_to_playlist != NULL) {
+        rd->tl->callbacks.on_add_to_playlist(rd->info, rd->tl->user_data);
     }
 }
 
@@ -217,8 +342,20 @@ static GtkWidget *build_welcome_page(void)
     gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
     gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
 
-    GtkWidget *logo = gtk_image_new_from_icon_name("multimedia-audio-player", GTK_ICON_SIZE_DIALOG);
-    gtk_image_set_pixel_size(GTK_IMAGE(logo), 128);
+    GtkWidget *logo = NULL;
+    gchar *svg_path = find_welcome_logo_path();
+    if (svg_path != NULL) {
+        GdkPixbuf *pix = gdk_pixbuf_new_from_file_at_scale(svg_path, 128, 128, TRUE, NULL);
+        if (pix != NULL) {
+            logo = gtk_image_new_from_pixbuf(pix);
+            g_object_unref(pix);
+        }
+        g_free(svg_path);
+    }
+    if (logo == NULL) {
+        logo = gtk_image_new_from_icon_name("multimedia-audio-player", GTK_ICON_SIZE_DIALOG);
+        gtk_image_set_pixel_size(GTK_IMAGE(logo), 128);
+    }
 
     GtkWidget *title = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(title),
@@ -226,7 +363,7 @@ static GtkWidget *build_welcome_page(void)
 
     GtkWidget *subtitle = gtk_label_new(
         "Reproductor • Extractor / Conversor (MP3, OGG, FLAC, WAV) • Editor de Etiquetas\n\n"
-        "Navega en el panel izquierdo hacia tu carpeta de música, pendrive USB o unidad CD/DVD.");
+        "Navega en el panel izquierdo o arrastra una carpeta / archivos de audio aquí.");
     gtk_label_set_justify(GTK_LABEL(subtitle), GTK_JUSTIFY_CENTER);
 
     gtk_box_pack_start(GTK_BOX(box), logo, FALSE, FALSE, 0);
@@ -234,6 +371,16 @@ static GtkWidget *build_welcome_page(void)
     gtk_box_pack_start(GTK_BOX(box), subtitle, FALSE, FALSE, 0);
 
     return box;
+}
+
+static GtkWidget *create_mode_tab(GtkRadioButton *group, const gchar *label,
+                                  TrackViewMode mode, TrackList *tl)
+{
+    GtkWidget *btn = gtk_radio_button_new_with_label_from_widget(group, label);
+    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(btn), FALSE);
+    g_object_set_data(G_OBJECT(btn), "view-mode", GINT_TO_POINTER(mode));
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_tab_toggled), tl);
+    return btn;
 }
 
 TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_data)
@@ -247,29 +394,54 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
     gtk_widget_set_margin_start(tl->container, 6);
     gtk_widget_set_margin_end(tl->container, 6);
 
-    /* 1. Barra superior centrada */
     GtkWidget *nav_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_halign(nav_box, GTK_ALIGN_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(nav_box), "linked");
 
-    GtkWidget *btn_col = gtk_radio_button_new_with_label(NULL, "Lista de colecciones");
-    GtkWidget *btn_q   = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(btn_col), "Cola de reproducción");
-    GtkWidget *btn_his = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(btn_col), "Historial");
+    tl->tab_collection = create_mode_tab(NULL, "Lista de colecciones", TRACK_VIEW_COLLECTION, tl);
+    tl->tab_playlists  = create_mode_tab(GTK_RADIO_BUTTON(tl->tab_collection), "Listas de reproducción", TRACK_VIEW_PLAYLISTS, tl);
+    tl->tab_queue      = create_mode_tab(GTK_RADIO_BUTTON(tl->tab_collection), "Cola de reproducción", TRACK_VIEW_QUEUE, tl);
+    tl->tab_history    = create_mode_tab(GTK_RADIO_BUTTON(tl->tab_collection), "Historial", TRACK_VIEW_HISTORY, tl);
 
-    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(btn_col), FALSE);
-    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(btn_q),   FALSE);
-    gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(btn_his), FALSE);
-
-    g_signal_connect(btn_col, "toggled", G_CALLBACK(on_section_toggled), tl);
-    g_signal_connect(btn_q,   "toggled", G_CALLBACK(on_section_toggled), tl);
-    g_signal_connect(btn_his, "toggled", G_CALLBACK(on_section_toggled), tl);
-
-    gtk_box_pack_start(GTK_BOX(nav_box), btn_col, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(nav_box), btn_q,   FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(nav_box), btn_his, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_box), tl->tab_collection, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_box), tl->tab_playlists,  FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_box), tl->tab_queue,      FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_box), tl->tab_history,    FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tl->container), nav_box, FALSE, FALSE, 0);
 
-    /* 2. Controles de reproducción GRANDES centrados */
+    tl->playlist_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(tl->playlist_bar, GTK_ALIGN_CENTER);
+    gtk_widget_set_no_show_all(tl->playlist_bar, TRUE);
+
+    GtkWidget *pl_lbl = gtk_label_new("Lista activa:");
+    tl->playlist_combo = gtk_combo_box_text_new();
+    gtk_widget_set_size_request(tl->playlist_combo, 240, -1);
+    g_signal_connect(tl->playlist_combo, "changed", G_CALLBACK(on_playlist_combo_changed), tl);
+
+    GtkWidget *new_pl_btn = gtk_button_new_with_label("Nueva lista");
+    g_signal_connect(new_pl_btn, "clicked", G_CALLBACK(on_new_pl_btn_clicked), tl);
+
+    tl->del_playlist_btn = gtk_button_new_with_label("Eliminar lista");
+    g_signal_connect(tl->del_playlist_btn, "clicked", G_CALLBACK(on_del_pl_btn_clicked), tl);
+
+    gtk_box_pack_start(GTK_BOX(tl->playlist_bar), pl_lbl,               FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->playlist_bar), tl->playlist_combo,   FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->playlist_bar), new_pl_btn,           FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->playlist_bar), tl->del_playlist_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->container), tl->playlist_bar, FALSE, FALSE, 2);
+
+    tl->aux_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_halign(tl->aux_bar, GTK_ALIGN_CENTER);
+    gtk_widget_set_no_show_all(tl->aux_bar, TRUE);
+
+    tl->aux_info_label = gtk_label_new("");
+    tl->aux_clear_btn = gtk_button_new_with_label("Vaciar");
+    g_signal_connect(tl->aux_clear_btn, "clicked", G_CALLBACK(on_aux_clear_clicked), tl);
+
+    gtk_box_pack_start(GTK_BOX(tl->aux_bar), tl->aux_info_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->aux_bar), tl->aux_clear_btn,  FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tl->container), tl->aux_bar, FALSE, FALSE, 2);
+
     tl->playback_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(tl->playback_revealer),
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
@@ -279,9 +451,22 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
     gtk_widget_set_margin_top(pb_vbox, 4);
     gtk_widget_set_margin_bottom(pb_vbox, 4);
 
-    GtkWidget *transport_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *transport_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(transport_row, GTK_ALIGN_CENTER);
 
+    tl->shuffle_btn = gtk_toggle_button_new();
+    gtk_button_set_image(GTK_BUTTON(tl->shuffle_btn),
+                         gtk_image_new_from_icon_name("media-playlist-shuffle", GTK_ICON_SIZE_BUTTON));
+    gtk_widget_set_tooltip_text(tl->shuffle_btn, "Reproducción aleatoria (Shuffle)");
+    g_signal_connect(tl->shuffle_btn, "toggled", G_CALLBACK(on_shuffle_toggled), tl);
+
+    tl->repeat_btn = gtk_button_new_with_label("Repetir: No");
+    gtk_button_set_image(GTK_BUTTON(tl->repeat_btn),
+                         gtk_image_new_from_icon_name("media-playlist-repeat", GTK_ICON_SIZE_BUTTON));
+    gtk_button_set_always_show_image(GTK_BUTTON(tl->repeat_btn), TRUE);
+    g_signal_connect(tl->repeat_btn, "clicked", G_CALLBACK(on_repeat_clicked), tl);
+
+    gtk_box_pack_start(GTK_BOX(transport_row), tl->shuffle_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(transport_row),
         create_big_transport_btn("media-skip-backward", "Anterior", 28, G_CALLBACK(on_btn_prev), tl), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(transport_row),
@@ -292,17 +477,17 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
         create_big_transport_btn("media-playback-stop", "Detener", 28, G_CALLBACK(on_btn_stop), tl), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(transport_row),
         create_big_transport_btn("media-skip-forward", "Siguiente", 28, G_CALLBACK(on_btn_next), tl), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(transport_row), tl->repeat_btn, FALSE, FALSE, 0);
 
     tl->convert_album_btn = gtk_button_new_with_label("Convertir todo el álbum");
     gtk_button_set_image(GTK_BUTTON(tl->convert_album_btn),
                          gtk_image_new_from_icon_name("audio-x-generic", GTK_ICON_SIZE_BUTTON));
     gtk_button_set_always_show_image(GTK_BUTTON(tl->convert_album_btn), TRUE);
     gtk_widget_set_sensitive(tl->convert_album_btn, FALSE);
-    gtk_widget_set_margin_start(tl->convert_album_btn, 16);
+    gtk_widget_set_margin_start(tl->convert_album_btn, 10);
     g_signal_connect(tl->convert_album_btn, "clicked", G_CALLBACK(on_btn_convert_album), tl);
     gtk_box_pack_start(GTK_BOX(transport_row), tl->convert_album_btn, FALSE, FALSE, 0);
 
-    /* Fila de tiempo, barra de progreso y volumen */
     GtkWidget *slider_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     tl->pos_label = gtk_label_new("00:00");
     tl->dur_label = gtk_label_new("00:00");
@@ -328,7 +513,6 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
     gtk_container_add(GTK_CONTAINER(tl->playback_revealer), pb_vbox);
     gtk_box_pack_start(GTK_BOX(tl->container), tl->playback_revealer, FALSE, FALSE, 0);
 
-    /* 3. Barra de búsqueda */
     tl->search_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     tl->search_entry = gtk_search_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(tl->search_entry), "Búsqueda...");
@@ -336,7 +520,6 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
     gtk_box_pack_start(GTK_BOX(tl->search_box), tl->search_entry, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(tl->container), tl->search_box, FALSE, FALSE, 0);
 
-    /* 4. Stack: Bienvenida vs Lista de pistas */
     tl->stack = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(tl->stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
     gtk_stack_add_named(GTK_STACK(tl->stack), build_welcome_page(), "welcome");
@@ -356,7 +539,7 @@ TrackList *track_list_create(const TrackListCallbacks *callbacks, gpointer user_
     gtk_widget_set_size_request(h_art, 130, -1);
     gtk_widget_set_halign(h_art, GTK_ALIGN_START);
     gtk_widget_set_size_request(h_fmt, 60, -1);
-    gtk_widget_set_size_request(h_act, 250, -1);
+    gtk_widget_set_size_request(h_act, 305, -1);
 
     gtk_box_pack_start(GTK_BOX(header), h_num, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(header), h_tit, TRUE, TRUE, 0);
@@ -392,6 +575,81 @@ void track_list_set_search_visible(TrackList *tl, gboolean visible)
     if (tl != NULL && tl->search_box != NULL) {
         gtk_widget_set_visible(tl->search_box, visible);
     }
+}
+
+void track_list_set_view_mode(TrackList *tl, TrackViewMode mode)
+{
+    if (tl == NULL) return;
+    tl->view_mode = mode;
+
+    tl->suppress_signals = TRUE;
+    GtkWidget *target_tab = (mode == TRACK_VIEW_PLAYLISTS) ? tl->tab_playlists :
+                            (mode == TRACK_VIEW_QUEUE)     ? tl->tab_queue :
+                            (mode == TRACK_VIEW_HISTORY)   ? tl->tab_history :
+                                                             tl->tab_collection;
+    if (!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(target_tab))) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(target_tab), TRUE);
+    }
+    tl->suppress_signals = FALSE;
+
+    gtk_widget_hide(tl->playlist_bar);
+    gtk_widget_hide(tl->aux_bar);
+
+    if (mode == TRACK_VIEW_PLAYLISTS) {
+        gtk_widget_set_no_show_all(tl->playlist_bar, FALSE);
+        gtk_widget_show_all(tl->playlist_bar);
+        gtk_widget_hide(tl->convert_album_btn);
+    } else if (mode == TRACK_VIEW_QUEUE || mode == TRACK_VIEW_HISTORY) {
+        gtk_button_set_label(GTK_BUTTON(tl->aux_clear_btn),
+                             (mode == TRACK_VIEW_QUEUE) ? "Vaciar cola" : "Limpiar historial");
+        gtk_widget_set_no_show_all(tl->aux_bar, FALSE);
+        gtk_widget_show_all(tl->aux_bar);
+        gtk_widget_hide(tl->convert_album_btn);
+    } else {
+        gtk_widget_show(tl->convert_album_btn);
+    }
+}
+
+void track_list_set_aux_status(TrackList *tl, const gchar *info_text, gboolean can_clear)
+{
+    if (tl == NULL) return;
+    gtk_label_set_text(GTK_LABEL(tl->aux_info_label), info_text ? info_text : "");
+    gtk_widget_set_sensitive(tl->aux_clear_btn, can_clear);
+}
+
+void track_list_set_playlists(TrackList *tl, GPtrArray *names, const gchar *select_name)
+{
+    if (tl == NULL) return;
+
+    tl->suppress_signals = TRUE;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(tl->playlist_combo));
+
+    gint active_idx = 0;
+    if (names != NULL) {
+        for (guint i = 0; i < names->len; i++) {
+            const gchar *n = (const gchar *)g_ptr_array_index(names, i);
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tl->playlist_combo), n);
+            if (select_name != NULL && g_strcmp0(n, select_name) == 0) {
+                active_idx = (gint)i;
+            }
+        }
+    }
+
+    gboolean has_items = (names != NULL && names->len > 0);
+    gtk_widget_set_sensitive(tl->playlist_combo, has_items);
+    gtk_widget_set_sensitive(tl->del_playlist_btn, has_items);
+
+    if (has_items) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(tl->playlist_combo), active_idx);
+    }
+
+    tl->suppress_signals = FALSE;
+}
+
+gchar *track_list_get_selected_playlist(TrackList *tl)
+{
+    if (tl == NULL) return NULL;
+    return gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(tl->playlist_combo));
 }
 
 void track_list_clear(TrackList *tl)
@@ -434,6 +692,7 @@ void track_list_add_track(TrackList *tl, const TrackInfo *info)
     rd->info = track_info_copy(info);
 
     GtkWidget *row = gtk_list_box_row_new();
+    rd->row = row;
     g_object_set_data_full(G_OBJECT(row), "track-row-data", rd, track_row_data_free);
 
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -462,15 +721,27 @@ void track_list_add_track(TrackList *tl, const TrackInfo *info)
     GtkWidget *actions_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     GtkWidget *btn_conv  = gtk_button_new_with_label("Convertir");
     GtkWidget *btn_share = gtk_button_new_with_label("Compartir");
-    GtkWidget *btn_queue = gtk_button_new_with_label("Añadir a lista");
 
     g_signal_connect(btn_conv,  "clicked", G_CALLBACK(on_row_convert_clicked), rd);
     g_signal_connect(btn_share, "clicked", G_CALLBACK(on_row_share_clicked), rd);
-    g_signal_connect(btn_queue, "clicked", G_CALLBACK(on_row_add_queue_clicked), rd);
 
     gtk_box_pack_start(GTK_BOX(actions_box), btn_conv,  FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions_box), btn_share, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(actions_box), btn_queue, FALSE, FALSE, 0);
+
+    if (tl->view_mode != TRACK_VIEW_QUEUE) {
+        GtkWidget *btn_q = gtk_button_new_with_label("+ Cola");
+        gtk_widget_set_tooltip_text(btn_q, "Encolar pista en Cola de reproducción");
+        g_signal_connect(btn_q, "clicked", G_CALLBACK(on_row_enqueue_clicked), rd);
+        gtk_box_pack_start(GTK_BOX(actions_box), btn_q, FALSE, FALSE, 0);
+    }
+
+    const gchar *list_btn_label =
+        (tl->view_mode == TRACK_VIEW_PLAYLISTS) ? "Quitar de lista" :
+        (tl->view_mode == TRACK_VIEW_QUEUE)     ? "Quitar de cola" :
+                                                  "Añadir a lista";
+    GtkWidget *btn_list = gtk_button_new_with_label(list_btn_label);
+    g_signal_connect(btn_list, "clicked", G_CALLBACK(on_row_list_action_clicked), rd);
+    gtk_box_pack_start(GTK_BOX(actions_box), btn_list, FALSE, FALSE, 0);
 
     gtk_box_pack_start(GTK_BOX(hbox), rd->num_label,    FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hbox), rd->title_label,  TRUE,  TRUE,  0);
@@ -514,6 +785,49 @@ void track_list_update_selected(TrackList *tl, const TrackInfo *info)
     gtk_label_set_text(GTK_LABEL(rd->artist_label), rd->info->artist);
 }
 
+GPtrArray *track_list_get_all_tracks(TrackList *tl)
+{
+    GPtrArray *arr = g_ptr_array_new_with_free_func((GDestroyNotify)track_info_free);
+    if (tl == NULL) return arr;
+
+    GList *children = gtk_container_get_children(GTK_CONTAINER(tl->list_box));
+    for (GList *l = children; l != NULL; l = l->next) {
+        TrackRowData *rd = g_object_get_data(G_OBJECT(l->data), "track-row-data");
+        if (rd != NULL && rd->info != NULL) {
+            g_ptr_array_add(arr, track_info_copy(rd->info));
+        }
+    }
+    g_list_free(children);
+    return arr;
+}
+
+void track_list_update_all_tracks(TrackList *tl, GPtrArray *updated_tracks)
+{
+    if (tl == NULL || updated_tracks == NULL) return;
+
+    GList *children = gtk_container_get_children(GTK_CONTAINER(tl->list_box));
+    guint idx = 0;
+    for (GList *l = children; l != NULL && idx < updated_tracks->len; l = l->next, idx++) {
+        TrackRowData *rd = g_object_get_data(G_OBJECT(l->data), "track-row-data");
+        const TrackInfo *src = g_ptr_array_index(updated_tracks, idx);
+        if (rd == NULL || src == NULL) continue;
+
+        g_free(rd->info->title);  rd->info->title  = g_strdup(src->title ? src->title : "");
+        g_free(rd->info->artist); rd->info->artist = g_strdup(src->artist ? src->artist : "");
+        g_free(rd->info->album);  rd->info->album  = g_strdup(src->album ? src->album : "");
+        g_free(rd->info->genre);  rd->info->genre  = g_strdup(src->genre ? src->genre : "");
+        rd->info->track_num = src->track_num;
+        rd->info->year      = src->year;
+
+        gchar num_buf[16];
+        g_snprintf(num_buf, sizeof(num_buf), "%d", rd->info->track_num);
+        gtk_label_set_text(GTK_LABEL(rd->num_label), rd->info->track_num > 0 ? num_buf : "-");
+        gtk_label_set_text(GTK_LABEL(rd->title_label), rd->info->title);
+        gtk_label_set_text(GTK_LABEL(rd->artist_label), rd->info->artist);
+    }
+    g_list_free(children);
+}
+
 void track_list_set_progress(TrackList *tl, gdouble pos_sec, gdouble dur_sec)
 {
     if (tl == NULL) return;
@@ -543,6 +857,21 @@ TrackInfo *track_list_get_selected(TrackList *tl)
 
     TrackRowData *rd = g_object_get_data(G_OBJECT(row), "track-row-data");
     return (rd != NULL) ? track_info_copy(rd->info) : NULL;
+}
+
+void track_list_select_by_path(TrackList *tl, const gchar *file_path)
+{
+    if (tl == NULL || file_path == NULL) return;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(tl->list_box));
+    for (GList *l = children; l != NULL; l = l->next) {
+        GtkListBoxRow *row = GTK_LIST_BOX_ROW(l->data);
+        TrackRowData *rd = g_object_get_data(G_OBJECT(row), "track-row-data");
+        if (rd != NULL && rd->info != NULL && g_strcmp0(rd->info->file_path, file_path) == 0) {
+            gtk_list_box_select_row(GTK_LIST_BOX(tl->list_box), row);
+            break;
+        }
+    }
+    g_list_free(children);
 }
 
 TrackInfo *track_list_select_relative(TrackList *tl, gint delta)

@@ -13,7 +13,7 @@ DIST_WIN_DIR="dist/windows"
 LINUX_INSTALL_DIR="/opt/${APP_NAME}"
 WIN_INSTALL_DIR="C:\\Program Files\\${APP_NAME}"
 
-# Paquetes pkg-config base (se irán sumando gstreamer-1.0, taglib_c, etc. según avancemos)
+# Paquetes pkg-config base
 GTK_PKG="${GTK_PKG:-gtk+-3.0}"
 EXTRA_PKGS="${EXTRA_PKGS:-gstreamer-1.0 taglib_c}"
 
@@ -55,7 +55,7 @@ Variables de entorno opcionales:
   CC             Compilador C nativo (por defecto: gcc).
   WIN_CC         Compilador C cruzado MinGW (ej. x86_64-w64-mingw32-gcc).
   GTK_PKG        Paquete pkg-config de GTK (por defecto: gtk+-3.0; alternativa: gtk4).
-  EXTRA_PKGS     Librerías pkg-config adicionales (ej. "gstreamer-1.0 taglib_c").
+  EXTRA_PKGS     Librerías pkg-config adicionales (por defecto: "gstreamer-1.0 taglib_c").
 
 Ejemplos:
   ./build.sh --clean --debug -x
@@ -245,7 +245,7 @@ compile_project() {
     fi
 
     local base_cflags="-std=c11 -Wall -Wextra -I${SRC_DIR} ${mode_flags} ${pkg_cflags}"
-    local ldflags="${pkg_libs}"
+    local ldflags="${pkg_libs} -lm"
 
     # En Windows en modo Release ocultamos la consola negra de fondo
     if [[ "${target_bin}" == *.exe ]] && [ "${mode}" = "release" ]; then

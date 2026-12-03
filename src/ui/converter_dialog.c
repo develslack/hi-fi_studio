@@ -15,6 +15,7 @@ typedef struct {
     GtkWidget *start_btn;
     GtkWidget *cancel_btn;
     const gchar *source_path;
+    GPtrArray *items;
     gboolean is_full_album;
     TranscodeJob *active_job;
 } ConverterDialogState;
@@ -92,17 +93,17 @@ static void on_transcode_finished(gboolean success, gboolean cancelled, gint con
 
     if (success) {
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->progress_bar), 1.0);
-        gchar *done_txt = g_strdup_printf("Completado: %d pista%s convertida%s con sus etiquetas.",
+        gchar *done_txt = g_strdup_printf("Completado: %d pista%s procesada%s con sus etiquetas.",
                                           converted_count,
                                           converted_count == 1 ? "" : "s",
                                           converted_count == 1 ? "" : "s");
         gtk_label_set_text(GTK_LABEL(st->status_label), done_txt);
         g_free(done_txt);
     } else {
-        gtk_label_set_text(GTK_LABEL(st->status_label), "Error durante la conversión.");
+        gtk_label_set_text(GTK_LABEL(st->status_label), "Error durante el proceso.");
         GtkWidget *err_dlg = gtk_message_dialog_new(
             GTK_WINDOW(st->dialog), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-            "No se pudo completar la conversión:\n%s",
+            "No se pudo completar la operación:\n%s",
             error_msg ? error_msg : "Error desconocido");
         gtk_dialog_run(GTK_DIALOG(err_dlg));
         gtk_widget_destroy(err_dlg);
@@ -138,6 +139,7 @@ static void on_start_clicked(GtkButton *btn, gpointer data)
 
     TranscodeOptions opts = {
         .source_path   = (gchar *)st->source_path,
+        .items         = st->items,
         .is_full_album = st->is_full_album,
         .format        = fmt,
         .quality_index = gtk_combo_box_get_active(GTK_COMBO_BOX(st->quality_combo)),
@@ -180,16 +182,18 @@ static gboolean on_dialog_delete_event(GtkWidget *widget, GdkEvent *event, gpoin
     ConverterDialogState *st = (ConverterDialogState *)data;
     if (st->active_job != NULL) {
         transcoder_job_cancel(st->active_job);
-        return TRUE; /* Esperar a que termine limpiamente antes de destruir */
+        return TRUE;
     }
     return FALSE;
 }
 
 void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
-                           const gchar *source_path, gboolean is_full_album)
+                           const gchar *source_path, GPtrArray *items,
+                           gboolean is_full_album, const AppSettings *settings)
 {
     gchar *title = g_strdup_printf("%s — HI-FI Studio",
-                                   is_full_album ? "Convertir álbum completo" : "Convertir pista");
+                                   is_full_album ? "Convertir / Extraer álbum completo"
+                                                 : "Convertir / Extraer pista");
 
     GtkWidget *dialog = gtk_dialog_new();
     gtk_window_set_title(GTK_WINDOW(dialog), title);
@@ -202,6 +206,7 @@ void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
     ConverterDialogState st = {
         .dialog        = dialog,
         .source_path   = source_path,
+        .items         = items,
         .is_full_album = is_full_album
     };
 
@@ -228,17 +233,25 @@ void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
     gtk_grid_set_row_spacing(GTK_GRID(st.grid), 10);
     gtk_grid_set_column_spacing(GTK_GRID(st.grid), 12);
 
+    const gchar *default_fmt = (settings && settings->default_convert_format)
+                                   ? settings->default_convert_format
+                                   : "MP3";
+    const gchar *fmts[] = { "FLAC", "MP3", "OGG", "WAV" };
+    gint active_fmt_idx = 1;
+
     GtkWidget *fmt_lbl = gtk_label_new("Formato de salida:");
     gtk_widget_set_halign(fmt_lbl, GTK_ALIGN_START);
     st.format_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(st.format_combo), "FLAC");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(st.format_combo), "MP3");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(st.format_combo), "OGG");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(st.format_combo), "WAV");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(st.format_combo), 1);
+    for (gint i = 0; i < (gint)G_N_ELEMENTS(fmts); i++) {
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(st.format_combo), fmts[i]);
+        if (g_strcmp0(default_fmt, fmts[i]) == 0) {
+            active_fmt_idx = i;
+        }
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(st.format_combo), active_fmt_idx);
     gtk_widget_set_hexpand(st.format_combo, TRUE);
 
-    st.quality_label = gtk_label_new("Bitrate (MP3):");
+    st.quality_label = gtk_label_new("Calidad:");
     gtk_widget_set_halign(st.quality_label, GTK_ALIGN_START);
     st.quality_combo = gtk_combo_box_text_new();
     gtk_widget_set_hexpand(st.quality_combo, TRUE);
@@ -263,12 +276,23 @@ void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
     gtk_widget_set_halign(out_lbl, GTK_ALIGN_START);
     st.output_chooser = gtk_file_chooser_button_new("Seleccionar carpeta de salida",
                                                     GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER);
-    if (source_path != NULL && *source_path != '\0') {
+
+    if (settings != NULL && settings->default_convert_dir != NULL &&
+        *settings->default_convert_dir != '\0' &&
+        g_file_test(settings->default_convert_dir, G_FILE_TEST_IS_DIR)) {
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(st.output_chooser),
+                                            settings->default_convert_dir);
+    } else if (source_path != NULL && *source_path != '\0' &&
+               !g_str_has_prefix(source_path, "cdda://")) {
         gchar *dir = g_file_test(source_path, G_FILE_TEST_IS_DIR)
                          ? g_strdup(source_path)
                          : g_path_get_dirname(source_path);
         gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(st.output_chooser), dir);
         g_free(dir);
+    } else if (settings != NULL && settings->default_music_dir != NULL &&
+               g_file_test(settings->default_music_dir, G_FILE_TEST_IS_DIR)) {
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(st.output_chooser),
+                                            settings->default_music_dir);
     }
 
     gtk_grid_attach(GTK_GRID(st.grid), fmt_lbl,           0, 0, 1, 1);
@@ -284,20 +308,18 @@ void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
 
     gtk_box_pack_start(GTK_BOX(content), st.grid, TRUE, TRUE, 4);
 
-    /* Progreso y estado */
     st.progress_bar = gtk_progress_bar_new();
-    st.status_label = gtk_label_new("Listo para convertir.");
+    st.status_label = gtk_label_new("Listo para iniciar.");
     gtk_widget_set_halign(st.status_label, GTK_ALIGN_START);
     gtk_label_set_ellipsize(GTK_LABEL(st.status_label), PANGO_ELLIPSIZE_END);
 
     gtk_box_pack_start(GTK_BOX(content), st.progress_bar, FALSE, FALSE, 2);
     gtk_box_pack_start(GTK_BOX(content), st.status_label, FALSE, FALSE, 0);
 
-    /* Botonera inferior */
     GtkWidget *btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(btn_box, GTK_ALIGN_END);
     st.cancel_btn = gtk_button_new_with_mnemonic("_Cerrar");
-    st.start_btn  = gtk_button_new_with_mnemonic("_Iniciar conversión");
+    st.start_btn  = gtk_button_new_with_mnemonic("_Iniciar");
     gtk_style_context_add_class(gtk_widget_get_style_context(st.start_btn), "suggested-action");
 
     g_signal_connect(st.cancel_btn, "clicked", G_CALLBACK(on_cancel_clicked), &st);
@@ -307,7 +329,7 @@ void converter_dialog_show(GtkWindow *parent, const gchar *target_title,
     gtk_box_pack_start(GTK_BOX(btn_box), st.start_btn,  FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(content), btn_box, FALSE, FALSE, 4);
 
-    populate_quality_options(&st, "MP3");
+    populate_quality_options(&st, fmts[active_fmt_idx]);
     g_signal_connect(st.format_combo, "changed", G_CALLBACK(on_format_changed), &st);
 
     gtk_widget_show_all(dialog);

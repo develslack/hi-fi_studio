@@ -26,7 +26,6 @@ static void populate_directory(FileBrowserPane *fb, const gchar *dir_path)
 
     gtk_list_store_clear(fb->dir_store);
 
-    /* Entrada para subir al directorio padre */
     gchar *parent = g_path_get_dirname(dir_path);
     if (parent != NULL && g_strcmp0(parent, dir_path) != 0) {
         GtkTreeIter iter;
@@ -73,12 +72,32 @@ static void populate_directory(FileBrowserPane *fb, const gchar *dir_path)
     g_list_free(subdirs);
 }
 
+static void on_read_cd_clicked(GtkButton *btn, gpointer data)
+{
+    (void)btn;
+    FileBrowserPane *fb = (FileBrowserPane *)data;
+    if (fb->on_read_cd != NULL) {
+        fb->on_read_cd(fb->user_data);
+    }
+}
+
 static void on_places_open_location(GtkPlacesSidebar *sidebar, GFile *location,
                                     GtkPlacesOpenFlags flags, gpointer data)
 {
     (void)sidebar;
     (void)flags;
     FileBrowserPane *fb = (FileBrowserPane *)data;
+
+    gchar *uri = g_file_get_uri(location);
+    if (uri != NULL && g_str_has_prefix(uri, "cdda://")) {
+        g_free(uri);
+        if (fb->on_read_cd != NULL) {
+            fb->on_read_cd(fb->user_data);
+        }
+        return;
+    }
+    g_free(uri);
+
     gchar *path = g_file_get_path(location);
     if (path != NULL) {
         populate_directory(fb, path);
@@ -123,7 +142,6 @@ static void on_dir_selection_changed(GtkTreeSelection *sel, gpointer data)
                            DIR_COL_NAME, &name,
                            DIR_COL_PATH, &target_path,
                            -1);
-        /* Un clic selecciona el álbum sin subir de nivel si es ".." */
         if (target_path != NULL && name != NULL && !g_str_has_prefix(name, "..")) {
             if (fb->on_folder_selected != NULL) {
                 fb->on_folder_selected(target_path, fb->user_data);
@@ -134,31 +152,42 @@ static void on_dir_selection_changed(GtkTreeSelection *sel, gpointer data)
     }
 }
 
-FileBrowserPane *file_browser_pane_create(FolderSelectedCb on_folder_selected, gpointer user_data)
+FileBrowserPane *file_browser_pane_create(const gchar *initial_dir,
+                                          FolderSelectedCb on_folder_selected,
+                                          ReadAudioCdCb on_read_cd,
+                                          gpointer user_data)
 {
     FileBrowserPane *fb = g_new0(FileBrowserPane, 1);
     fb->on_folder_selected = on_folder_selected;
+    fb->on_read_cd = on_read_cd;
     fb->user_data = user_data;
 
     fb->container = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
 
-    /* Mitad superior: Lugares, Pendrives USB y Unidades ópticas CD/DVD */
     fb->places_sidebar = gtk_places_sidebar_new();
     gtk_places_sidebar_set_show_desktop(GTK_PLACES_SIDEBAR(fb->places_sidebar), TRUE);
     gtk_places_sidebar_set_show_other_locations(GTK_PLACES_SIDEBAR(fb->places_sidebar), TRUE);
-    gtk_places_sidebar_set_local_only(GTK_PLACES_SIDEBAR(fb->places_sidebar), TRUE);
+    gtk_places_sidebar_set_local_only(GTK_PLACES_SIDEBAR(fb->places_sidebar), FALSE);
     g_signal_connect(fb->places_sidebar, "open-location",
                      G_CALLBACK(on_places_open_location), fb);
 
-    /* Mitad inferior: Navegador de subdirectorios */
-    GtkWidget *dir_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *dir_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+
+    fb->cd_button = gtk_button_new_with_label("Leer CD de Audio");
+    gtk_button_set_image(GTK_BUTTON(fb->cd_button),
+                         gtk_image_new_from_icon_name("media-optical", GTK_ICON_SIZE_BUTTON));
+    gtk_button_set_always_show_image(GTK_BUTTON(fb->cd_button), TRUE);
+    gtk_widget_set_margin_start(fb->cd_button, 6);
+    gtk_widget_set_margin_end(fb->cd_button, 6);
+    gtk_widget_set_margin_top(fb->cd_button, 4);
+    g_signal_connect(fb->cd_button, "clicked", G_CALLBACK(on_read_cd_clicked), fb);
+    gtk_box_pack_start(GTK_BOX(dir_box), fb->cd_button, FALSE, FALSE, 0);
 
     fb->path_label = gtk_label_new("");
     gtk_widget_set_halign(fb->path_label, GTK_ALIGN_START);
     gtk_label_set_ellipsize(GTK_LABEL(fb->path_label), PANGO_ELLIPSIZE_START);
     gtk_widget_set_margin_start(fb->path_label, 6);
     gtk_widget_set_margin_end(fb->path_label, 6);
-    gtk_widget_set_margin_top(fb->path_label, 4);
     gtk_box_pack_start(GTK_BOX(dir_box), fb->path_label, FALSE, FALSE, 0);
 
     fb->dir_store = gtk_list_store_new(DIR_NUM_COLS, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
@@ -190,12 +219,14 @@ FileBrowserPane *file_browser_pane_create(FolderSelectedCb on_folder_selected, g
     gtk_paned_pack2(GTK_PANED(fb->container), dir_box, TRUE, FALSE);
     gtk_paned_set_position(GTK_PANED(fb->container), 240);
 
-    /* Directorio inicial: carpeta de Música del usuario o HOME */
-    const gchar *music_dir = g_get_user_special_dir(G_USER_DIRECTORY_MUSIC);
-    if (music_dir == NULL || !g_file_test(music_dir, G_FILE_TEST_IS_DIR)) {
-        music_dir = g_get_home_dir();
+    const gchar *start_dir = initial_dir;
+    if (start_dir == NULL || !g_file_test(start_dir, G_FILE_TEST_IS_DIR)) {
+        start_dir = g_get_user_special_dir(G_USER_DIRECTORY_MUSIC);
     }
-    populate_directory(fb, music_dir);
+    if (start_dir == NULL || !g_file_test(start_dir, G_FILE_TEST_IS_DIR)) {
+        start_dir = g_get_home_dir();
+    }
+    populate_directory(fb, start_dir);
 
     return fb;
 }

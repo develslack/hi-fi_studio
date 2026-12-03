@@ -27,11 +27,42 @@ typedef struct {
     gchar *error_msg;
 } FinishedIdleData;
 
+TranscodeInputItem *transcode_input_item_new(const gchar *source_uri, const gchar *title,
+                                             const gchar *artist, const gchar *album,
+                                             const gchar *genre, gint track_num, gint year)
+{
+    TranscodeInputItem *item = g_new0(TranscodeInputItem, 1);
+    item->source_uri = g_strdup(source_uri ? source_uri : "");
+    item->title      = g_strdup(title ? title : "");
+    item->artist     = g_strdup(artist ? artist : "");
+    item->album      = g_strdup(album ? album : "");
+    item->genre      = g_strdup(genre ? genre : "");
+    item->track_num  = track_num;
+    item->year       = year;
+    return item;
+}
+
+void transcode_input_item_free(TranscodeInputItem *item)
+{
+    if (item != NULL) {
+        g_free(item->source_uri);
+        g_free(item->title);
+        g_free(item->artist);
+        g_free(item->album);
+        g_free(item->genre);
+        g_free(item);
+    }
+}
+
 void transcode_options_clear(TranscodeOptions *opts)
 {
     if (opts == NULL) return;
     g_clear_pointer(&opts->source_path, g_free);
     g_clear_pointer(&opts->output_dir, g_free);
+    if (opts->items != NULL) {
+        g_ptr_array_unref(opts->items);
+        opts->items = NULL;
+    }
 }
 
 static gboolean is_job_cancelled(TranscodeJob *job)
@@ -111,18 +142,44 @@ static const gchar *format_extension(TranscodeFormat fmt)
     }
 }
 
-static gchar *build_output_filepath(const gchar *in_path, const gchar *out_dir, TranscodeFormat fmt)
+static gchar *sanitize_filename_part(const gchar *text)
 {
-    gchar *base = g_path_get_basename(in_path);
-    gchar *dot = strrchr(base, '.');
-    if (dot != NULL) *dot = '\0';
+    gchar *clean = g_strdup(text && *text ? text : "Pista");
+    g_strstrip(clean);
+    for (gchar *p = clean; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':' || *p == '*' ||
+            *p == '?' || *p == '"' || *p == '<' || *p == '>' || *p == '|') {
+            *p = '-';
+        }
+    }
+    return clean;
+}
 
+static gchar *build_output_filepath(const TranscodeInputItem *item,
+                                    const gchar *out_dir, TranscodeFormat fmt)
+{
     const gchar *ext = format_extension(fmt);
+    gchar *base = NULL;
+
+    if (g_str_has_prefix(item->source_uri, "cdda://")) {
+        gchar *safe_title = sanitize_filename_part(item->title);
+        if (item->track_num > 0) {
+            base = g_strdup_printf("%02d - %s", item->track_num, safe_title);
+        } else {
+            base = g_strdup(safe_title);
+        }
+        g_free(safe_title);
+    } else {
+        base = g_path_get_basename(item->source_uri);
+        gchar *dot = strrchr(base, '.');
+        if (dot != NULL) *dot = '\0';
+    }
+
     gchar *out_name = g_strdup_printf("%s.%s", base, ext);
     gchar *out_path = g_build_filename(out_dir, out_name, NULL);
 
-    /* Evitar pisar el archivo origen si carpeta y extensión coinciden */
-    if (g_strcmp0(in_path, out_path) == 0) {
+    if (!g_str_has_prefix(item->source_uri, "cdda://") &&
+        g_strcmp0(item->source_uri, out_path) == 0) {
         g_free(out_name);
         g_free(out_path);
         out_name = g_strdup_printf("%s_converted.%s", base, ext);
@@ -202,11 +259,10 @@ static gboolean build_encoder_tail(GstElement *pipeline, GstElement *upstream,
         return gst_element_link_many(upstream, enc, mux, NULL);
     }
 
-    /* TRANSCODE_FMT_MP3: prioriza lamemp3enc, con respaldo en avenc_mp3 (gst-libav) */
     GstElement *enc = gst_element_factory_make("lamemp3enc", "enc");
     if (enc != NULL) {
         if (opts->quality_index == 3) {
-            g_object_set(enc, "target", 0, "quality", 0.0f, NULL); /* VBR V0 */
+            g_object_set(enc, "target", 0, "quality", 0.0f, NULL);
         } else {
             gint kbps = (opts->quality_index == 0) ? 320 :
                         (opts->quality_index == 1) ? 256 : 192;
@@ -230,18 +286,22 @@ static gboolean build_encoder_tail(GstElement *pipeline, GstElement *upstream,
     return FALSE;
 }
 
-static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
+static gboolean convert_single_item(TranscodeJob *job, const TranscodeInputItem *item,
                                     gint file_idx, gint total_files, gchar **out_err)
 {
-    gchar *base_name = g_path_get_basename(in_path);
-    gchar *out_path = build_output_filepath(in_path, job->opts.output_dir, job->opts.format);
+    gboolean is_cd = g_str_has_prefix(item->source_uri, "cdda://");
+    gchar *display_name = (item->title && *item->title)
+                              ? g_strdup(item->title)
+                              : g_path_get_basename(item->source_uri);
+    gchar *out_path = build_output_filepath(item, job->opts.output_dir, job->opts.format);
 
     GError *uri_err = NULL;
-    gchar *uri = gst_filename_to_uri(in_path, &uri_err);
+    gchar *uri = is_cd ? g_strdup(item->source_uri)
+                       : gst_filename_to_uri(item->source_uri, &uri_err);
     if (uri == NULL) {
         *out_err = g_strdup(uri_err ? uri_err->message : "URI inválida.");
         g_clear_error(&uri_err);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
@@ -260,7 +320,7 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
         if (sink)     gst_object_unref(sink);
         *out_err = g_strdup("No se pudieron instanciar los elementos base de GStreamer.");
         g_free(uri);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
@@ -276,7 +336,7 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
     if (!gst_element_link(conv, resamp)) {
         *out_err = g_strdup("Error al enlazar audioconvert -> audioresample.");
         gst_object_unref(pipeline);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
@@ -297,7 +357,7 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
         if (!gst_element_link(resamp, capsfilter)) {
             *out_err = g_strdup("Error al aplicar frecuencia/canales seleccionados.");
             gst_object_unref(pipeline);
-            g_free(base_name);
+            g_free(display_name);
             g_free(out_path);
             return FALSE;
         }
@@ -306,7 +366,7 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
 
     if (!build_encoder_tail(pipeline, tail_upstream, &job->opts, out_err)) {
         gst_object_unref(pipeline);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
@@ -321,16 +381,16 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
     if (!linked_sink) {
         *out_err = g_strdup("No se pudo conectar el codificador con el archivo de salida.");
         gst_object_unref(pipeline);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
 
     if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-        *out_err = g_strdup("GStreamer no pudo iniciar la codificación del archivo.");
+        *out_err = g_strdup("GStreamer no pudo iniciar la codificación/extracción.");
         gst_element_set_state(pipeline, GST_STATE_NULL);
         gst_object_unref(pipeline);
-        g_free(base_name);
+        g_free(display_name);
         g_free(out_path);
         return FALSE;
     }
@@ -371,8 +431,9 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
         }
 
         gdouble overall = ((gdouble)file_idx + file_frac) / (gdouble)total_files;
-        gchar *status = g_strdup_printf("Convirtiendo (%d/%d): %s",
-                                        file_idx + 1, total_files, base_name);
+        gchar *status = g_strdup_printf("%s (%d/%d): %s",
+                                        is_cd ? "Extrayendo" : "Convirtiendo",
+                                        file_idx + 1, total_files, display_name);
         post_progress(job, overall, status);
         g_free(status);
     }
@@ -382,22 +443,36 @@ static gboolean convert_single_file(TranscodeJob *job, const gchar *in_path,
     gst_object_unref(pipeline);
 
     if (ok) {
-        /* Copiar metadatos del archivo original al archivo convertido */
         AudioTags tags = {0};
-        tagger_read(in_path, &tags);
-        if (tags.title == NULL) {
-            gchar *clean_title = g_strdup(base_name);
-            gchar *dot = strrchr(clean_title, '.');
-            if (dot != NULL) *dot = '\0';
-            tags.title = clean_title;
+        if (!is_cd) {
+            tagger_read(item->source_uri, &tags);
         }
+        if (item->title && *item->title) {
+            g_free(tags.title);
+            tags.title = g_strdup(item->title);
+        }
+        if (item->artist && *item->artist) {
+            g_free(tags.artist);
+            tags.artist = g_strdup(item->artist);
+        }
+        if (item->album && *item->album) {
+            g_free(tags.album);
+            tags.album = g_strdup(item->album);
+        }
+        if (item->genre && *item->genre) {
+            g_free(tags.genre);
+            tags.genre = g_strdup(item->genre);
+        }
+        if (item->track_num > 0) tags.track_num = item->track_num;
+        if (item->year > 0)      tags.year = item->year;
+
         tagger_write(out_path, &tags, NULL);
         audio_tags_clear(&tags);
     } else {
         g_unlink(out_path);
     }
 
-    g_free(base_name);
+    g_free(display_name);
     g_free(out_path);
     return ok;
 }
@@ -410,14 +485,23 @@ static gint compare_paths(gconstpointer a, gconstpointer b)
 static gpointer worker_thread_func(gpointer data)
 {
     TranscodeJob *job = (TranscodeJob *)data;
-    GList *files = NULL;
+    GPtrArray *work_items = g_ptr_array_new_with_free_func((GDestroyNotify)transcode_input_item_free);
 
-    if (job->opts.is_full_album) {
+    if (job->opts.items != NULL && job->opts.items->len > 0) {
+        for (guint i = 0; i < job->opts.items->len; i++) {
+            const TranscodeInputItem *src = g_ptr_array_index(job->opts.items, i);
+            g_ptr_array_add(work_items, transcode_input_item_new(
+                src->source_uri, src->title, src->artist, src->album,
+                src->genre, src->track_num, src->year));
+        }
+    } else if (job->opts.is_full_album && job->opts.source_path != NULL) {
         GDir *dir = g_dir_open(job->opts.source_path, 0, NULL);
         if (dir == NULL) {
+            g_ptr_array_unref(work_items);
             post_finished(job, FALSE, FALSE, 0, "No se pudo abrir la carpeta del álbum.");
             return NULL;
         }
+        GList *files = NULL;
         const gchar *entry = NULL;
         while ((entry = g_dir_read_name(dir)) != NULL) {
             if (is_supported_input_audio(entry)) {
@@ -426,42 +510,46 @@ static gpointer worker_thread_func(gpointer data)
         }
         g_dir_close(dir);
         files = g_list_sort(files, compare_paths);
-    } else if (job->opts.source_path != NULL &&
-               g_file_test(job->opts.source_path, G_FILE_TEST_IS_REGULAR)) {
-        files = g_list_prepend(files, g_strdup(job->opts.source_path));
+        for (GList *l = files; l != NULL; l = l->next) {
+            g_ptr_array_add(work_items, transcode_input_item_new(
+                (const gchar *)l->data, NULL, NULL, NULL, NULL, 0, 0));
+        }
+        g_list_free_full(files, g_free);
+    } else if (job->opts.source_path != NULL && *job->opts.source_path != '\0') {
+        g_ptr_array_add(work_items, transcode_input_item_new(
+            job->opts.source_path, NULL, NULL, NULL, NULL, 0, 0));
     }
 
-    gint total = (gint)g_list_length(files);
+    gint total = (gint)work_items->len;
     if (total == 0) {
-        post_finished(job, FALSE, FALSE, 0, "No se encontraron pistas de audio compatibles para convertir.");
+        g_ptr_array_unref(work_items);
+        post_finished(job, FALSE, FALSE, 0, "No se encontraron pistas compatibles para convertir.");
         return NULL;
     }
 
     gint converted = 0;
-    gint idx = 0;
     gchar *err_msg = NULL;
     gboolean all_ok = TRUE;
 
-    for (GList *l = files; l != NULL; l = l->next) {
+    for (gint idx = 0; idx < total; idx++) {
         if (is_job_cancelled(job)) {
             all_ok = FALSE;
             break;
         }
-        const gchar *in_path = (const gchar *)l->data;
-        if (convert_single_file(job, in_path, idx, total, &err_msg)) {
+        const TranscodeInputItem *item = g_ptr_array_index(work_items, (guint)idx);
+        if (convert_single_item(job, item, idx, total, &err_msg)) {
             converted++;
         } else {
             all_ok = FALSE;
             break;
         }
-        idx++;
     }
 
-    g_list_free_full(files, g_free);
+    g_ptr_array_unref(work_items);
 
     gboolean cancelled = is_job_cancelled(job);
     if (all_ok && !cancelled) {
-        post_progress(job, 1.0, "Conversión finalizada.");
+        post_progress(job, 1.0, "Proceso finalizado.");
     }
     post_finished(job, all_ok && !cancelled, cancelled, converted, err_msg);
     g_free(err_msg);
@@ -486,6 +574,16 @@ TranscodeJob *transcoder_start(const TranscodeOptions *opts,
     job->opts.sample_rate   = opts->sample_rate;
     job->opts.channels      = opts->channels;
     job->opts.output_dir    = g_strdup(opts->output_dir);
+
+    if (opts->items != NULL) {
+        job->opts.items = g_ptr_array_new_with_free_func((GDestroyNotify)transcode_input_item_free);
+        for (guint i = 0; i < opts->items->len; i++) {
+            const TranscodeInputItem *src = g_ptr_array_index(opts->items, i);
+            g_ptr_array_add(job->opts.items, transcode_input_item_new(
+                src->source_uri, src->title, src->artist, src->album,
+                src->genre, src->track_num, src->year));
+        }
+    }
 
     if (callbacks != NULL) {
         job->callbacks = *callbacks;
